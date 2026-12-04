@@ -26,9 +26,20 @@ static const char *MANAGER_PATH = "/org/gnome/SessionManager";
 static const char *MANAGER_INTERFACE = "org.gnome.SessionManager";
 // GSM_INHIBITOR_FLAG_IDLE
 static const uint32_t MANAGER_FLAG_IDLE = 8;
-// Calls to the session manager are given up after this long, so that a
-// session manager that hangs can't stop the logind fallback.
+// A session manager that has not answered within this long is covered for by
+// the logind lock, so that one that hangs can't hold up idle inhibition.
 static const uint64_t MANAGER_CALL_TIMEOUT_USEC = 3 * 1000 * 1000;
+// How long the answer to Inhibit is waited for. A busy session manager
+// (typically right after login) can answer long after the call; the inhibitor
+// is registered on its side by then, so dropping the answer would leak it.
+static const uint64_t MANAGER_ANSWER_TIMEOUT_USEC =
+	24ULL * 60 * 60 * 1000 * 1000;
+
+static uint64_t now_usec() {
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (uint64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
+}
 
 // Takes a logind "idle" inhibitor lock and returns a copy of its fd, or -1 if
 // the lock could not be taken.
@@ -142,7 +153,10 @@ void Idle::connectSessionBus() {
 }
 
 void Idle::dropSessionBus() {
-	// The session manager drops our inhibitor along with the connection.
+	// The session manager drops our inhibitors along with the connection,
+	// including one whose answer is still outstanding.
+	inhibitCall = sd_bus_slot_unref(inhibitCall);
+	answered = false;
 	sd_bus_flush_close_unref(sessionBus);
 	sessionBus = nullptr;
 	managerOwner.clear();
@@ -168,55 +182,111 @@ int Idle::onOwnerChanged(sd_bus_message *message, void *userdata,
 }
 
 void Idle::inhibitManager() {
-	sd_bus_message *reply = nullptr;
-	sd_bus_error error = SD_BUS_ERROR_NULL;
-	string owner = managerOwner;
-	int ret = sd_bus_call_method(sessionBus, owner.c_str(), MANAGER_PATH,
-								 MANAGER_INTERFACE, "Inhibit", &error, &reply,
-								 "susu", APP_ID, 0u, REASON, MANAGER_FLAG_IDLE);
-	if (ret >= 0)
-		ret = sd_bus_message_read(reply, "u", &cookie);
+	// Sent to the unique name, so that the answer comes from the owner that
+	// registers the inhibitor.
+	sd_bus_message *message = nullptr;
+	int ret = sd_bus_message_new_method_call(sessionBus, &message,
+											 managerOwner.c_str(), MANAGER_PATH,
+											 MANAGER_INTERFACE, "Inhibit");
 	if (ret >= 0) {
-		haveCookie = true;
-		cookieOwner = owner;
-	} else {
-		fprintf(stderr, "Could not inhibit idle through %s: %s\n", MANAGER_NAME,
-				error.message ? error.message : strerror(-ret));
-		managerFailed = true;
+		ret = sd_bus_message_append(message, "susu", APP_ID, 0u, REASON,
+									MANAGER_FLAG_IDLE);
 	}
-	sd_bus_error_free(&error);
-	sd_bus_message_unref(reply);
+	if (ret >= 0) {
+		ret = sd_bus_call_async(sessionBus, &inhibitCall, message,
+								&Idle::onInhibitReply, this,
+								MANAGER_ANSWER_TIMEOUT_USEC);
+	}
+	sd_bus_message_unref(message);
+	if (ret < 0) {
+		fprintf(stderr, "Could not inhibit idle through %s: %s\n", MANAGER_NAME,
+				strerror(-ret));
+		managerFailed = true;
+		return;
+	}
+	callOwner = managerOwner;
+	callSentUsec = now_usec();
+}
+
+int Idle::onInhibitReply(sd_bus_message *message, void *userdata,
+						 sd_bus_error *) {
+	Idle *self = (Idle *)userdata;
+	self->inhibitCall = sd_bus_slot_unref(self->inhibitCall);
+	self->answered = true;
+	self->answerError.clear();
+	const sd_bus_error *error = sd_bus_message_get_error(message);
+	if (error) {
+		self->answerError = error->message ? error->message : error->name;
+		return 0;
+	}
+	int ret = sd_bus_message_read(message, "u", &self->answerCookie);
+	if (ret < 0)
+		self->answerError = strerror(-ret);
+	return 0;
+}
+
+void Idle::handleAnswer(bool wantActive) {
+	answered = false;
+	// The owner may have been replaced while the call was outstanding. Its
+	// answer is then no verdict on the current owner, and its cookie is not
+	// one to hold on to.
+	bool current = !managerOwner.empty() && callOwner == managerOwner;
+	if (!answerError.empty()) {
+		fprintf(stderr, "Could not inhibit idle through %s: %s\n", MANAGER_NAME,
+				answerError.c_str());
+		if (current)
+			managerFailed = true;
+	} else if (wantActive && current) {
+		haveCookie = true;
+		cookie = answerCookie;
+		cookieOwner = callOwner;
+	} else {
+		// Audio went quiet before the answer came: the inhibitor must not
+		// stay registered.
+		releaseCookie(callOwner, answerCookie);
+	}
+}
+
+void Idle::releaseCookie(const string &owner, uint32_t value) {
+	if (!sessionBus)
+		return;
+	// Sent to the unique name, so it can only reach the owner that handed out
+	// the cookie. It fails harmlessly when that owner is gone. Nothing waits
+	// for the answer, so a slow session manager can't hold up the worker.
+	sd_bus_call_method_async(sessionBus, nullptr, owner.c_str(), MANAGER_PATH,
+							 MANAGER_INTERFACE, "Uninhibit", nullptr, nullptr,
+							 "u", value);
 }
 
 void Idle::uninhibitManager() {
 	if (!haveCookie)
 		return;
 	haveCookie = false;
-	if (!sessionBus)
-		return;
-	// Sent to the unique name, so it can only reach the owner that handed out
-	// the cookie. It fails harmlessly when that owner is gone.
-	sd_bus_call_method(sessionBus, cookieOwner.c_str(), MANAGER_PATH,
-					   MANAGER_INTERFACE, "Uninhibit", nullptr, nullptr, "u",
-					   cookie);
+	releaseCookie(cookieOwner, cookie);
 }
 
 void Idle::sync(bool wantActive, bool report) {
 	if (report)
 		lockFailed = false; // retry logind on every audio event
 
+	if (answered)
+		handleAnswer(wantActive);
+
+	awaitingAnswer = false;
 	if (wantActive) {
-		if (!haveCookie && !managerOwner.empty() && !managerFailed &&
-			sessionBus) {
+		if (!haveCookie && !inhibitCall && !managerOwner.empty() &&
+			!managerFailed && sessionBus) {
 			inhibitManager();
 		}
+		awaitingAnswer = inhibitCall &&
+						 now_usec() - callSentUsec < MANAGER_CALL_TIMEOUT_USEC;
 		if (haveCookie) {
 			// Hand over: the session manager's inhibitor is in place.
 			if (lockFd >= 0) {
 				close(lockFd);
 				lockFd = -1;
 			}
-		} else if (lockFd < 0 && !lockFailed) {
+		} else if (lockFd < 0 && !lockFailed && !awaitingAnswer) {
 			lockFd = take_inhibit_lock();
 			lockFailed = lockFd < 0;
 		}
@@ -234,14 +304,20 @@ void Idle::sync(bool wantActive, bool report) {
 		line = LINE_NOT_INHIBITED;
 	} else if (haveCookie || lockFd >= 0) {
 		line = LINE_INHIBITED;
+	} else if (awaitingAnswer) {
+		// Not known yet: the line follows the answer, or the logind lock
+		// once the answer is overdue.
+		line = nullptr;
 	} else {
 		line = LINE_FAILED;
 	}
 	// Besides one line per audio event, print when the state changes on its
 	// own (the session manager came or went), but not before the first event.
-	if (report || (lastLine && line != lastLine)) {
+	reportDue = reportDue || report;
+	if (line && (reportDue || (lastLine && line != lastLine))) {
 		cout << line << endl;
 		lastLine = line;
+		reportDue = false;
 	}
 }
 
@@ -277,14 +353,16 @@ void Idle::run() {
 			fds[1].fd = sd_bus_get_fd(sessionBus);
 			fds[1].events = (short)sd_bus_get_events(sessionBus);
 			uint64_t until = 0;
-			if (sd_bus_get_timeout(sessionBus, &until) > 0 &&
-				until != UINT64_MAX) {
-				struct timespec now;
-				clock_gettime(CLOCK_MONOTONIC, &now);
-				uint64_t nowUsec =
-					(uint64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
-				timeoutMs =
-					until > nowUsec ? (int)((until - nowUsec + 999) / 1000) : 0;
+			if (sd_bus_get_timeout(sessionBus, &until) <= 0)
+				until = UINT64_MAX;
+			// Wake up when an answer becomes overdue, for the logind lock.
+			if (awaitingAnswer &&
+				callSentUsec + MANAGER_CALL_TIMEOUT_USEC < until) {
+				until = callSentUsec + MANAGER_CALL_TIMEOUT_USEC;
+			}
+			if (until != UINT64_MAX) {
+				uint64_t now = now_usec();
+				timeoutMs = until > now ? (int)((until - now + 999) / 1000) : 0;
 			}
 		}
 		if (poll(fds, 2, timeoutMs) < 0 && errno != EINTR) {
