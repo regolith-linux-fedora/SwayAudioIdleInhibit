@@ -36,7 +36,7 @@ logind_dep = dependency('lib' + get_option('logind-provider'), required: true)
 
 add_project_arguments('-D', 'HAVE_' + get_option('logind-provider').to_upper(), language: 'cpp')
 
-executable(
+exe = executable(
 	'sway-audio-idle-inhibit',
 	files(
 		'./src/data.cpp',
@@ -54,3 +54,10 @@ executable(
 )
 
 install_data('sway-audio-idle-inhibit.service', install_dir : '/usr/lib/systemd/user' )
+
+test(
+	'late-inhibit-reply',
+	find_program('tests/late-inhibit-reply.sh'),
+	args: [exe],
+	timeout: 120,
+)
