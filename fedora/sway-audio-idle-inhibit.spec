@@ -34,8 +34,17 @@ an audio source or audio sink is active
    | sed -E 's|^(/usr/lib/python3[^/]*/site-packages/[^/]+)/.*|\1|; s|^(/usr/share/man/.*)$|\1*|' \
    | sort -u | sed -E 's|^(/etc/.*)$|%config(noreplace) \1|') > sway-audio-idle-inhibit.files
 
+%pre -n sway-audio-idle-inhibit
+if [ $1 -gt 1 ]; then cat /usr/lib/systemd/user-preset/80-sway-audio-idle-inhibit.preset > %{_localstatedir}/lib/rpm-state/sway-audio-idle-inhibit-user-preset.old 2>/dev/null || :; fi
+
 %post -n sway-audio-idle-inhibit
 %systemd_user_post sway-audio-idle-inhibit.service
+if [ $1 -gt 1 ] && [ -f %{_localstatedir}/lib/rpm-state/sway-audio-idle-inhibit-user-preset.old ]; then
+    for u in sway-audio-idle-inhibit.service; do
+        grep -qx "enable $u" %{_localstatedir}/lib/rpm-state/sway-audio-idle-inhibit-user-preset.old || systemctl --no-reload preset --global "$u" || :
+    done
+fi
+rm -f %{_localstatedir}/lib/rpm-state/sway-audio-idle-inhibit-user-preset.old
 
 %preun -n sway-audio-idle-inhibit
 %systemd_user_preun sway-audio-idle-inhibit.service
@@ -43,5 +52,5 @@ an audio source or audio sink is active
 %files -f sway-audio-idle-inhibit.files
 
 %changelog
-* Fri Nov 20 2026 Joseph Moon <joemoonmeta@meta.com> - 2.0.5-1
+* Sat Dec 05 2026 Joseph Moon <joemoonmeta@meta.com> - 2.0.5-1
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)
