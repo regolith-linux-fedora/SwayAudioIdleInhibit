@@ -10,6 +10,11 @@ Source0:        %{name}-%{version}.tar.gz
 BuildRequires:  make
 BuildRequires:  meson
 BuildRequires:  gcc
+BuildRequires:  pulseaudio-utils
+BuildRequires:  pipewire
+BuildRequires:  pipewire-pulseaudio
+BuildRequires:  wireplumber
+BuildRequires:  dbus-daemon
 BuildRequires:  systemd-rpm-macros
 BuildRequires:  pkgconfig(libpulse)
 BuildRequires:  pkgconfig(libsystemd)
@@ -26,6 +31,9 @@ an audio source or audio sink is active
 %build
 %set_build_flags
 %make_build -f fedora/Makefile build MESON_FLAGS="--buildtype=plain"
+
+%check
+make -f fedora/Makefile check
 
 %install
 %make_install -f fedora/Makefile PREFIX=%{_prefix} LIBDIR=%{_libdir} SYSCONFDIR=%{_sysconfdir}
@@ -55,5 +63,5 @@ rm -f %{_localstatedir}/lib/rpm-state/sway-audio-idle-inhibit-user-preset.old
 %files -f sway-audio-idle-inhibit.files
 
 %changelog
-* Sun Dec 06 2026 Joseph Moon <joemoonmeta@meta.com> - 2.0.5-1
+* Mon Dec 07 2026 Joseph Moon <joemoonmeta@meta.com> - 2.0.5-1
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)
