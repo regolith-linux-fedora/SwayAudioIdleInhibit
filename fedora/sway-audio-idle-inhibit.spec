@@ -49,8 +49,11 @@ rm -f %{_localstatedir}/lib/rpm-state/sway-audio-idle-inhibit-user-preset.old
 %preun -n sway-audio-idle-inhibit
 %systemd_user_preun sway-audio-idle-inhibit.service
 
+%postun -n sway-audio-idle-inhibit
+%systemd_user_postun_with_restart sway-audio-idle-inhibit.service
+
 %files -f sway-audio-idle-inhibit.files
 
 %changelog
-* Sat Dec 05 2026 Joseph Moon <joemoonmeta@meta.com> - 2.0.5-1
+* Sun Dec 06 2026 Joseph Moon <joemoonmeta@meta.com> - 2.0.5-1
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)
