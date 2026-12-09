@@ -19,6 +19,13 @@
 // which every idle handler in such a session honours. Otherwise a logind
 // "idle" inhibitor lock is taken. A worker thread owns the session
 // bus connection and every inhibitor; update() only records the new state.
+//
+// The session manager's Inhibit is called asynchronously and its answer is
+// collected whenever it arrives, however late: the manager registers the
+// inhibitor when it handles the call, and only the cookie in the answer lets
+// it be released again. While the answer is outstanding the worker keeps
+// following the audio state, and the logind lock covers for the manager once
+// it has not answered within a few seconds.
 class Idle {
   public:
 	Idle();
@@ -43,13 +50,30 @@ class Idle {
 	int lockFd = -1;			// logind inhibitor lock
 	bool lockFailed = false;	// logind lock failed since the last update
 	const char *lastLine = nullptr;
+	bool reportDue = false; // an audio event is still waiting for its line
+
+	// The Inhibit call in flight, if any; at most one is sent at a time.
+	sd_bus_slot *inhibitCall = nullptr;
+	std::string callOwner; // unique name the call went to
+	uint64_t callSentUsec = 0;
+	// Audio is active and the answer is outstanding but not overdue yet, as
+	// of the last sync().
+	bool awaitingAnswer = false;
+	// Its answer, stored by onInhibitReply() and handled by sync().
+	bool answered = false;
+	uint32_t answerCookie = 0;
+	std::string answerError; // empty when the answer carried a cookie
 
 	void run();
 	void connectSessionBus();
 	void dropSessionBus();
 	void sync(bool wantActive, bool report);
 	void inhibitManager();
+	void handleAnswer(bool wantActive);
 	void uninhibitManager();
+	void releaseCookie(const std::string &owner, uint32_t value);
 	static int onOwnerChanged(sd_bus_message *message, void *userdata,
+							  sd_bus_error *error);
+	static int onInhibitReply(sd_bus_message *message, void *userdata,
 							  sd_bus_error *error);
 };
