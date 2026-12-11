@@ -61,3 +61,10 @@ test(
 )
 
 install_data('sway-audio-idle-inhibit.service', install_dir : '/usr/lib/systemd/user' )
+
+test(
+	'late-inhibit-reply',
+	find_program('tests/late-inhibit-reply.sh'),
+	args: [exe],
+	timeout: 120,
+)
